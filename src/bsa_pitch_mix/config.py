@@ -135,6 +135,82 @@ EXOGENOUS_ARCHETYPES: tuple[str, ...] = tuple(
 )
 
 # ---------------------------------------------------------------------------
+# Section 3: Hierarchical Outcome Models, Feature Views & Calibration
+# ---------------------------------------------------------------------------
+MODEL_COMPARISON_METRICS_PATH: Path = METRICS_DIR / "model_comparison.json"
+
+SHAPE_ONLY_NUMERIC_FEATURES: tuple[str, ...] = (
+    "release_speed",
+    "pfx_x_arm",
+    "pfx_z",
+    "release_spin_rate",
+    "release_extension",
+    "release_pos_x_arm",
+    "release_pos_z",
+    "arm_angle",
+    "same_hand",
+)
+
+SHAPE_ONLY_CATEGORICAL_FEATURES: tuple[str, ...] = (
+    "pitch_type",
+    "p_throws",
+)
+
+FULL_CONTEXT_EXTRA_NUMERIC_FEATURES: tuple[str, ...] = (
+    "plate_x_arm",
+    "plate_z",
+    "balls",
+    "strikes",
+    "n_thruorder_pitcher",
+)
+
+FULL_CONTEXT_NUMERIC_FEATURES: tuple[str, ...] = (
+    *SHAPE_ONLY_NUMERIC_FEATURES,
+    *FULL_CONTEXT_EXTRA_NUMERIC_FEATURES,
+)
+
+FULL_CONTEXT_CATEGORICAL_FEATURES: tuple[str, ...] = SHAPE_ONLY_CATEGORICAL_FEATURES
+
+SWING_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "swinging_strike",
+        "swinging_strike_blocked",
+        "foul",
+        "foul_tip",
+        "foul_bunt",
+        "missed_bunt",
+        "bunt_foul_tip",
+        "hit_into_play",
+        "hit_into_play_no_out",
+        "hit_into_play_score",
+    }
+)
+CALLED_STRIKE_DESCRIPTIONS: frozenset[str] = frozenset({"called_strike"})
+WHIFF_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "swinging_strike",
+        "swinging_strike_blocked",
+        "foul_tip",
+        "missed_bunt",
+    }
+)
+BIP_DESCRIPTIONS: frozenset[str] = frozenset(
+    {
+        "hit_into_play",
+        "hit_into_play_no_out",
+        "hit_into_play_score",
+    }
+)
+HARD_HIT_EXIT_VELO_MPH: float = 95.0
+
+PRIMARY_BINARY_HEADS: tuple[str, ...] = ("swing", "called_strike", "whiff", "bip")
+BIP_ROLE_BINARY_HEADS: tuple[str, ...] = ("gb", "pu", "hard_hit")
+ALL_BINARY_HEADS: tuple[str, ...] = (*PRIMARY_BINARY_HEADS, *BIP_ROLE_BINARY_HEADS)
+
+PROB_CLIP_EPS: float = 1e-6
+ECE_NUM_BINS: int = 15
+
+# ---------------------------------------------------------------------------
 # Qualification & Optimization Defaults (referenced in later phases)
 # ---------------------------------------------------------------------------
 MIN_PITCH_TYPE_COUNT: int = 25

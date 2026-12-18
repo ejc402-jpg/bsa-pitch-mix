@@ -309,6 +309,6 @@ def test_cli_help_and_stub_commands() -> None:
     for cmd in ("ingest", "preprocess", "train", "optimize", "backtest", "export-viz"):
         assert cmd in help_result.stdout
 
-    for stub_cmd in ("train", "optimize", "backtest", "export-viz"):
+    for stub_cmd in ("optimize", "backtest", "export-viz"):
         res = runner.invoke(app, [stub_cmd])
         assert res.exit_code == 0

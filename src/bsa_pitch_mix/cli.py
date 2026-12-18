@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
+import pandas as pd
 import typer
 from rich.console import Console
+from rich.table import Table
 
 from bsa_pitch_mix.config import (
     ALL_SEASONS,
     DEFAULT_CHUNK_DAYS,
+    MODEL_COMPARISON_METRICS_PATH,
     PROCESSED_DATA_DIR,
     RAW_DATA_DIR,
 )
 from bsa_pitch_mix.data.ingest import ingest_seasons, load_raw_seasons
 from bsa_pitch_mix.data.preprocess import preprocess_splits
+from bsa_pitch_mix.models.hierarchy import XGBHierarchyConfig, train_and_evaluate_ladder
 
 app = typer.Typer(
     name="bsa-pitch-mix",
@@ -102,9 +106,94 @@ def preprocess(
 
 
 @app.command()
-def train() -> None:
-    """Train Tier 0/1/2 hierarchical outcome models and calibrate on 2025 (stub)."""
-    console.print("[yellow]train: Not yet implemented (scheduled for Phases 2–3).[/yellow]")
+def train(
+    processed_dir: Annotated[
+        Path,
+        typer.Option(
+            "--processed-dir",
+            help="Directory containing statcast_{train,val,test}.parquet splits.",
+        ),
+    ] = PROCESSED_DATA_DIR,
+    metrics_path: Annotated[
+        Path,
+        typer.Option(
+            "--metrics-path",
+            help="Output JSON path for the 3-tier model comparison metrics.",
+        ),
+    ] = MODEL_COMPARISON_METRICS_PATH,
+    calibration_method: Annotated[
+        Literal["isotonic", "platt"],
+        typer.Option(
+            "--calibration-method",
+            help="Post-hoc probability calibration method fitted on 2025 validation split.",
+        ),
+    ] = "isotonic",
+    n_estimators: Annotated[
+        int,
+        typer.Option("--n-estimators", help="Number of boosting trees for Tier 2 XGBoost heads."),
+    ] = 200,
+    max_depth: Annotated[
+        int,
+        typer.Option("--max-depth", help="Maximum tree depth for Tier 2 XGBoost heads."),
+    ] = 5,
+) -> None:
+    """Train Tier 0/1/2 hierarchical models (2023–2024), calibrate (2025), evaluate (2026)."""
+    split_paths = {
+        name: processed_dir / f"statcast_{name}.parquet" for name in ("train", "val", "test")
+    }
+    missing = [str(path) for path in split_paths.values() if not path.exists()]
+    if missing:
+        console.print(
+            "[bold red]Missing processed split Parquet files:[/bold red] "
+            + ", ".join(missing)
+            + "\nRun `bsa-pitch-mix preprocess` first."
+        )
+        raise typer.Exit(code=1)
+
+    train_df = pd.read_parquet(split_paths["train"], engine="pyarrow")
+    val_df = pd.read_parquet(split_paths["val"], engine="pyarrow")
+    test_df = pd.read_parquet(split_paths["test"], engine="pyarrow")
+
+    console.print(
+        f"[bold blue]Training 3-tier hierarchical ladder[/bold blue] "
+        f"(train={len(train_df):,}, val={len(val_df):,}, test={len(test_df):,}, "
+        f"calibration={calibration_method})"
+    )
+
+    xgb_cfg = XGBHierarchyConfig(n_estimators=n_estimators, max_depth=max_depth)
+    result = train_and_evaluate_ladder(
+        train_df,
+        val_df,
+        test_df,
+        calibration_method=calibration_method,
+        xgb_config=xgb_cfg,
+        metrics_output_path=metrics_path,
+    )
+
+    table = Table(title="2026 Out-of-Sample Model Comparison (Primary Tree Heads)")
+    table.add_column("Model", style="cyan")
+    table.add_column("Tier", justify="right")
+    table.add_column("View")
+    table.add_column("Log-Loss", justify="right")
+    table.add_column("Brier", justify="right")
+    table.add_column("ECE", justify="right")
+    table.add_column("RV RMSE", justify="right")
+
+    for model_name, stats in result.report["models"].items():
+        agg = stats["aggregate_primary_heads"]
+        rv = stats["expected_run_value"]
+        table.add_row(
+            model_name,
+            str(stats["tier"]),
+            str(stats["feature_view"]),
+            f"{agg['log_loss']:.4f}" if agg["log_loss"] is not None else "n/a",
+            f"{agg['brier_score']:.4f}" if agg["brier_score"] is not None else "n/a",
+            f"{agg['ece']:.4f}" if agg["ece"] is not None else "n/a",
+            f"{rv['rmse']:.4f}" if rv["rmse"] is not None else "n/a",
+        )
+
+    console.print(table)
+    console.print(f"[green]Saved 3-tier metrics report to:[/green] {metrics_path}")
 
 
 @app.command()

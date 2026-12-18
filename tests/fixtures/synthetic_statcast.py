@@ -116,3 +116,139 @@ def make_multi_season_dataset() -> pd.DataFrame:
     """Build a synthetic 2023–2026 dataset spanning train, val, and test splits."""
     frames = [make_eight_archetype_cohort(year) for year in (2023, 2024, 2025, 2026)]
     return pd.concat(frames, ignore_index=True)
+
+
+def make_hierarchical_modeling_dataset(
+    *,
+    n_per_season: int = 360,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Generate a deterministic, preprocessed 2023–2026 pitch dataset with full Statcast outcomes.
+
+    Includes realistic pitch physics, location, game state, ``description``, ``bb_type``,
+    ``launch_speed``, ``launch_angle``, and ``delta_run_exp`` across all 4 seasons so
+    Tier 0/1/2 hierarchical models and 2025 calibration can be tested cleanly.
+    """
+    import numpy as np
+
+    from bsa_pitch_mix.data.preprocess import clean_and_featurize
+
+    rng = np.random.default_rng(seed)
+    pitch_types = np.array(["FF", "SI", "SL", "CH", "CU"])
+    rows: list[dict[str, object]] = []
+
+    for season in (2023, 2024, 2025, 2026):
+        for idx in range(n_per_season):
+            p_throws = "R" if idx % 2 == 0 else "L"
+            stand = "R" if rng.random() < 0.6 else "L"
+            ptype = str(pitch_types[idx % len(pitch_types)])
+            balls = int(rng.integers(0, 4))
+            strikes = int(rng.integers(0, 3))
+            tto = int(rng.integers(1, 4))
+
+            base_velo = {"FF": 95.5, "SI": 94.0, "SL": 86.0, "CH": 85.0, "CU": 80.5}[ptype]
+            velo = float(base_velo + rng.normal(0.0, 2.0))
+            spin = float(2300.0 + rng.normal(0.0, 250.0))
+            ext = float(6.3 + rng.normal(0.0, 0.35))
+            pfx_x_arm = float(
+                {"FF": -0.7, "SI": -1.3, "SL": 0.6, "CH": -1.2, "CU": 0.9}[ptype]
+                + rng.normal(0.0, 0.3)
+            )
+            pfx_z = float(
+                {"FF": 1.4, "SI": 0.7, "SL": 0.2, "CH": 0.6, "CU": -0.9}[ptype]
+                + rng.normal(0.0, 0.25)
+            )
+            rel_x_arm = float(-2.0 + rng.normal(0.0, 0.4))
+            rel_z = float(5.9 + rng.normal(0.0, 0.35))
+            plate_x_arm = float(rng.normal(0.0, 0.75))
+            plate_z = float(2.5 + rng.normal(0.0, 0.7))
+            arm_angle = float(38.0 + rng.normal(0.0, 10.0))
+
+            # Raw coordinates follow Statcast sign convention (flipped for LHP)
+            sign = -1.0 if p_throws == "L" else 1.0
+            in_zone = (abs(plate_x_arm) <= 0.83) and (1.5 <= plate_z <= 3.5)
+
+            # Generative outcome hierarchy with signal from both shape and context
+            swing_logit = (1.1 if in_zone else -0.9) + 0.35 * strikes - 0.15 * balls
+            p_swing_true = 1.0 / (1.0 + np.exp(-swing_logit))
+            swung = bool(rng.random() < p_swing_true)
+
+            bb_type: str | None = None
+            launch_speed: float | None = None
+            launch_angle: float | None = None
+
+            if not swung:
+                cs_prob = 0.82 if in_zone else 0.08
+                if rng.random() < cs_prob:
+                    desc = "called_strike"
+                    dre = -0.055 if strikes < 2 else -0.22
+                else:
+                    desc = "ball"
+                    dre = 0.045 if balls < 3 else 0.24
+            else:
+                whiff_logit = -1.1 + 0.08 * (velo - 90.0) + (0.45 if ptype in {"SL", "CU"} else 0.0)
+                if rng.random() < (1.0 / (1.0 + np.exp(-whiff_logit))):
+                    desc = "swinging_strike"
+                    dre = -0.06 if strikes < 2 else -0.24
+                else:
+                    bip_prob = 0.46 if strikes < 2 else 0.38
+                    if rng.random() < bip_prob:
+                        desc = "hit_into_play"
+                        gb_prob = 0.58 if ptype == "SI" else 0.40
+                        pu_prob = 0.16 if ptype == "FF" else 0.08
+                        u = float(rng.random())
+                        if u < gb_prob:
+                            bb_type = "ground_ball"
+                            launch_angle = float(rng.normal(2.0, 6.0))
+                        elif u < gb_prob + pu_prob:
+                            bb_type = "popup"
+                            launch_angle = float(rng.normal(62.0, 6.0))
+                        else:
+                            bb_type = "line_drive" if u < 0.8 else "fly_ball"
+                            launch_angle = float(rng.normal(22.0, 8.0))
+                        launch_speed = float(89.5 + rng.normal(0.0, 9.0) - 0.3 * (velo - 90.0))
+                        dre = float(
+                            -0.08
+                            + 0.015 * (launch_speed - 89.0)
+                            + (0.12 if bb_type == "line_drive" else -0.05)
+                            + rng.normal(0.0, 0.15)
+                        )
+                    else:
+                        desc = "foul"
+                        dre = -0.035 if strikes < 2 else 0.0
+
+            rows.append(
+                {
+                    "pitcher": 100 + (idx % 8),
+                    "game_year": season,
+                    "game_pk": season * 10000 + (idx // 20),
+                    "at_bat_number": (idx % 20) + 1,
+                    "pitch_number": 1,
+                    "game_type": "R",
+                    "inning": 1 if (idx % 8) < 4 else 8,
+                    "pitch_type": ptype,
+                    "p_throws": p_throws,
+                    "stand": stand,
+                    "balls": balls,
+                    "strikes": strikes,
+                    "n_thruorder_pitcher": tto,
+                    "release_speed": velo,
+                    "release_spin_rate": spin,
+                    "release_extension": ext,
+                    "pfx_x": pfx_x_arm * sign,
+                    "pfx_z": pfx_z,
+                    "release_pos_x": rel_x_arm * sign,
+                    "release_pos_z": rel_z,
+                    "plate_x": plate_x_arm * sign,
+                    "plate_z": plate_z,
+                    "arm_angle": arm_angle,
+                    "description": desc,
+                    "bb_type": bb_type,
+                    "launch_speed": launch_speed,
+                    "launch_angle": launch_angle,
+                    "delta_run_exp": dre,
+                }
+            )
+
+    raw_df = pd.DataFrame(rows)
+    return clean_and_featurize(raw_df)
