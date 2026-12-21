@@ -291,6 +291,7 @@ def test_cli_train_saves_model_comparison_json(
     test_df.to_parquet(processed_dir / "statcast_test.parquet", engine="pyarrow", index=False)
 
     metrics_path = tmp_path / "artifacts" / "metrics" / "model_comparison.json"
+    models_dir = tmp_path / "artifacts" / "models"
 
     runner = CliRunner()
     result = runner.invoke(
@@ -301,6 +302,8 @@ def test_cli_train_saves_model_comparison_json(
             str(processed_dir),
             "--metrics-path",
             str(metrics_path),
+            "--models-dir",
+            str(models_dir),
             "--calibration-method",
             "isotonic",
             "--n-estimators",
@@ -311,6 +314,10 @@ def test_cli_train_saves_model_comparison_json(
     )
     assert result.exit_code == 0, result.output
     assert metrics_path.exists()
+    assert (models_dir / "tier2_xgboost_full_context.joblib").exists()
+    assert (models_dir / "tier2_xgboost_shape_only.joblib").exists()
+    assert (models_dir / "role_standardizer_2023_2024.joblib").exists()
+    assert (models_dir / "state_weights_2023_2024.joblib").exists()
 
     payload = json.loads(metrics_path.read_text(encoding="utf-8"))
     assert payload["metadata"]["train_seasons"] == [2023, 2024]

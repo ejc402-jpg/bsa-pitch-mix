@@ -46,12 +46,14 @@ CalibrationMethod = Literal["isotonic", "platt"]
 FloatArray = NDArray[np.float64]
 BoolArray = NDArray[np.bool_]
 
-# Minimal columns needed by Tier 0/1/2 hierarchical models and evaluation
+# Minimal columns needed by Tier 0/1/2 hierarchical models, role standardization, and evaluation
 MODEL_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "pitcher",
     "game_year",
     *FULL_CONTEXT_NUMERIC_FEATURES,
     *FULL_CONTEXT_CATEGORICAL_FEATURES,
     "release_pos_x",
+    "zone",
     "description",
     "bb_type",
     "launch_speed",

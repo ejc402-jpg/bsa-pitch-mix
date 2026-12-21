@@ -25,8 +25,13 @@ from bsa_pitch_mix.models.baselines import (
 )
 from bsa_pitch_mix.models.hierarchy import (
     LadderComparisonResult,
+    PersistedModelArtifacts,
     XGBHierarchyConfig,
     XGBoostHierarchicalModel,
+    fit_training_role_standardizer,
+    has_persisted_tier2_artifacts,
+    load_tier2_artifacts,
+    save_tier2_artifacts,
     train_and_evaluate_ladder,
 )
 from bsa_pitch_mix.models.roles import (
@@ -53,6 +58,7 @@ __all__ = [
     "MODEL_REQUIRED_COLUMNS",
     "OutcomeTargets",
     "PSDCheckResult",
+    "PersistedModelArtifacts",
     "PitcherSimilarityMatrix",
     "ProbabilityCalibrator",
     "RoleStandardizer",
@@ -70,9 +76,13 @@ __all__ = [
     "compute_state_weights",
     "evaluate_predictions",
     "extract_outcome_targets",
+    "fit_training_role_standardizer",
+    "has_persisted_tier2_artifacts",
     "identify_out_of_zone_mask",
     "load_modeling_split",
+    "load_tier2_artifacts",
     "prepare_feature_frame",
+    "save_tier2_artifacts",
     "train_and_evaluate_ladder",
     "validate_season_split",
     "verify_psd_matrix",

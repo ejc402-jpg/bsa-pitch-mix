@@ -214,14 +214,17 @@ def relative_smoothness_bound(
     lam: float,
     tau: float,
 ) -> float:
-    """Compute global KL-Bregman relative smoothness constant ``L_rel = lam * ||S||_max + tau``.
+    """Compute tight KL-Bregman relative smoothness constant on the simplex tangent space.
 
-    Since ``d^T S d <= ||S||_max * ||d||_1^2 <= ||S||_max * d^T diag(1 / w) d``
-    for all ``w in relint(Delta^{K-1})``, ``f`` is ``L_rel``-smooth relative to
-    negative entropy ``phi(w) = -H(w)`` globally on the entire simplex.
+    For any tangent direction ``d`` with ``1^T d = 0`` and ``c = 0.5 * (max(S) + min(S))``:
+        ``d^T S d = d^T (S - c 1 1^T) d <= 0.5 * (max(S) - min(S)) * ||d||_1^2``
+        ``        <= 0.5 * (max(S) - min(S)) * d^T diag(1 / w) d``
+    Hence ``f`` is globally ``L_rel``-smooth relative to ``phi(w) = -H(w)`` on ``Delta^{K-1}``
+    with ``L_rel = 0.5 * lam * (max(S) - min(S)) + tau``.
     """
-    s_max = float(np.max(np.abs(np.asarray(S, dtype=np.float64))))
-    return float(lam) * s_max + float(tau)
+    s_arr = np.asarray(S, dtype=np.float64)
+    s_half_range = 0.5 * (float(np.max(s_arr)) - float(np.min(s_arr)))
+    return float(lam) * s_half_range + float(tau)
 
 
 def verify_kkt_conditions(
@@ -522,6 +525,8 @@ def solve_mirror_descent(
     armijo_c: float = 1e-4,
     armijo_beta: float = 0.5,
     f_star: float | None = None,
+    record_history: bool = True,
+    validate_s: bool = True,
 ) -> OptimizationResult:
     """Solve the convex pitch-mix simplex program via Mirror Descent (Exponentiated Gradient).
 
@@ -541,7 +546,14 @@ def solve_mirror_descent(
     if step_size is not None and (not np.isfinite(step_size) or step_size <= 0.0):
         raise ValueError(f"step_size must be finite and > 0, got {step_size}.")
 
-    v_arr, s_sym, lam_f, tau_f = _validate_problem(v, S, lam, tau)
+    if validate_s:
+        v_arr, s_sym, lam_f, tau_f = _validate_problem(v, S, lam, tau)
+    else:
+        v_arr = np.asarray(v, dtype=np.float64)
+        s_sym = np.asarray(S, dtype=np.float64)
+        lam_f = float(lam)
+        tau_f = float(tau)
+
     k = v_arr.size
     w = _resolve_initial_weights(k, w0, strictly_interior=True)
 
@@ -562,15 +574,33 @@ def solve_mirror_descent(
     l_rel = relative_smoothness_bound(s_sym, lam_f, tau_f)
     base_eta = float(step_size) if step_size is not None else (1.0 / max(l_rel, 1e-12))
 
-    f_curr = pitch_mix_objective(w, v_arr, s_sym, lam_f, tau_f)
-    grad = pitch_mix_gradient(w, v_arr, s_sym, lam_f, tau_f)
-    kkt = verify_kkt_conditions(w, v_arr, s_sym, lam_f, tau_f, tol=tol)
+    # Fast log-space KL-Bregman path when fixed relative-smoothness step is used with tau > 0
+    log_w = np.log(np.maximum(w, 1e-300))
+    grad = v_arr + lam_f * (s_sym @ w)
+    if tau_f > 0.0:
+        grad = grad + tau_f * (1.0 + log_w)
 
-    objectives: list[float] = [f_curr]
-    stationarities: list[float] = [kkt.stationarity_residual]
-    step_sizes: list[float] = [0.0]
+    if tau_f > 0.0:
+        stat_res = 0.5 * float(np.max(grad) - np.min(grad))
+    else:
+        stat_res = verify_kkt_conditions(
+            w, v_arr, s_sym, lam_f, tau_f, tol=tol
+        ).stationarity_residual
 
-    converged = kkt.is_optimal
+    objectives: list[float] = []
+    stationarities: list[float] = []
+    step_sizes: list[float] = []
+    f_curr = (
+        pitch_mix_objective(w, v_arr, s_sym, lam_f, tau_f)
+        if (record_history or use_backtracking)
+        else 0.0
+    )
+    if record_history:
+        objectives.append(f_curr)
+        stationarities.append(stat_res)
+        step_sizes.append(0.0)
+
+    converged = stat_res <= tol
     iters = 0
 
     for it in range(1, max_iter + 1):
@@ -594,31 +624,119 @@ def solve_mirror_descent(
                 eta *= armijo_beta
             if not accepted:
                 break
+            w = w_next
+            log_w = np.log(np.maximum(w, 1e-300))
+            f_curr = f_next
         else:
-            w_next = kl_bregman_step(w, grad, eta)
-            f_next = pitch_mix_objective(w_next, v_arr, s_sym, lam_f, tau_f)
+            # Exact log-space KL-Bregman multiplicative update without redundant np.log calls
+            logits = log_w - eta * grad
+            logits -= float(np.max(logits))
+            exp_logits = np.exp(logits)
+            exp_sum = float(np.sum(exp_logits))
+            w = exp_logits / exp_sum
+            log_w = logits - math.log(exp_sum)
+            if record_history:
+                f_curr = pitch_mix_objective(w, v_arr, s_sym, lam_f, tau_f)
 
-        w = w_next
-        f_curr = f_next
-        grad = pitch_mix_gradient(w, v_arr, s_sym, lam_f, tau_f)
-        kkt = verify_kkt_conditions(w, v_arr, s_sym, lam_f, tau_f, tol=tol)
+        grad = v_arr + lam_f * (s_sym @ w)
+        if tau_f > 0.0:
+            grad = grad + tau_f * (1.0 + log_w)
+            stat_res = 0.5 * float(np.max(grad) - np.min(grad))
+        else:
+            stat_res = verify_kkt_conditions(
+                w, v_arr, s_sym, lam_f, tau_f, tol=tol
+            ).stationarity_residual
+
         iters = it
+        if record_history:
+            objectives.append(f_curr)
+            stationarities.append(stat_res)
+            step_sizes.append(eta)
 
-        objectives.append(f_curr)
-        stationarities.append(kkt.stationarity_residual)
-        step_sizes.append(eta)
-
-        if kkt.is_optimal:
+        if stat_res <= tol:
             converged = True
             break
 
+    f_final = (
+        f_curr
+        if (record_history or use_backtracking)
+        else pitch_mix_objective(w, v_arr, s_sym, lam_f, tau_f)
+    )
+    kkt = verify_kkt_conditions(w, v_arr, s_sym, lam_f, tau_f, tol=tol)
+    converged = kkt.is_optimal
+    if not record_history:
+        objectives = [f_final]
+        stationarities = [kkt.stationarity_residual]
+        step_sizes = [base_eta]
     history = _build_history(objectives, stationarities, step_sizes, f_star)
     return OptimizationResult(
         weights=w,
-        objective=f_curr,
+        objective=f_final,
         converged=converged,
         num_iterations=iters,
         kkt=kkt,
         history=history,
         method="mirror_descent",
     )
+
+
+def solve_mirror_descent_batch(
+    V: NDArray[np.floating[Any]],
+    S: NDArray[np.floating[Any]],
+    lam: NDArray[np.floating[Any]],
+    tau: NDArray[np.floating[Any]],
+    *,
+    max_iter: int = 10_000,
+    tol: float = 1e-9,
+) -> tuple[FloatArray, FloatArray]:
+    """Vectorized pure-NumPy Mirror Descent for ``M`` states sharing similarity matrix ``S``.
+
+    Solves ``min_{w_m in Delta^{K-1}} v_m^T w_m + (lam_m / 2) w_m^T S w_m - tau_m H(w_m)``
+    simultaneously for all ``m = 1, ..., M`` (with ``tau_m > 0``) using the exact
+    simplex-tangent relative smoothness step
+    ``eta_m = 1 / (0.5 * lam_m * (max(S) - min(S)) + tau_m)``.
+
+    Returns ``(W, stationarity_residuals)`` of shapes ``(M, K)`` and ``(M,)``.
+    """
+    v_mat = np.asarray(V, dtype=np.float64)
+    s_mat = np.asarray(S, dtype=np.float64)
+    lam_vec = np.asarray(lam, dtype=np.float64)
+    tau_vec = np.asarray(tau, dtype=np.float64)
+
+    if v_mat.ndim != 2 or v_mat.shape[0] == 0 or v_mat.shape[1] == 0:
+        raise ValueError(f"V must be a non-empty 2D (M, K) array, got shape {v_mat.shape}.")
+    m, k = v_mat.shape
+    if s_mat.shape != (k, k):
+        raise ValueError(f"S must have shape ({k}, {k}), got {s_mat.shape}.")
+    if lam_vec.shape != (m,) or tau_vec.shape != (m,):
+        raise ValueError("lam and tau must be 1D arrays of length M.")
+    if bool(np.any(tau_vec <= 0.0)):
+        raise ValueError("solve_mirror_descent_batch requires strictly positive tau > 0.")
+
+    if k == 1:
+        return np.ones((m, 1), dtype=np.float64), np.zeros(m, dtype=np.float64)
+
+    s_half_range = 0.5 * (float(np.max(s_mat)) - float(np.min(s_mat)))
+    lam_col = lam_vec[:, None]
+    tau_col = tau_vec[:, None]
+    eta_col = 1.0 / np.maximum(lam_col * s_half_range + tau_col, 1e-12)
+
+    w = np.full((m, k), 1.0 / float(k), dtype=np.float64)
+    log_w = np.full((m, k), -math.log(float(k)), dtype=np.float64)
+
+    grad = v_mat + lam_col * (w @ s_mat) + tau_col * (1.0 + log_w)
+    stat = 0.5 * (np.max(grad, axis=1) - np.min(grad, axis=1))
+
+    for _ in range(max_iter):
+        if float(np.max(stat)) <= tol:
+            break
+        logits = log_w - eta_col * grad
+        logits -= np.max(logits, axis=1, keepdims=True)
+        exp_logits = np.exp(logits)
+        exp_sum = np.sum(exp_logits, axis=1, keepdims=True)
+        w = exp_logits / exp_sum
+        log_w = logits - np.log(exp_sum)
+        grad = v_mat + lam_col * (w @ s_mat) + tau_col * (1.0 + log_w)
+        stat = 0.5 * (np.max(grad, axis=1) - np.min(grad, axis=1))
+
+    return w.astype(np.float64), np.asarray(stat, dtype=np.float64)

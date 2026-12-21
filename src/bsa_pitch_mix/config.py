@@ -15,6 +15,7 @@ PROCESSED_DATA_DIR: Path = DATA_DIR / "processed"
 ARTIFACTS_DIR: Path = PROJECT_ROOT / "artifacts"
 FIGURES_DIR: Path = ARTIFACTS_DIR / "figures"
 METRICS_DIR: Path = ARTIFACTS_DIR / "metrics"
+MODELS_DIR: Path = ARTIFACTS_DIR / "models"
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class PathConfig:
     artifacts_dir: Path = ARTIFACTS_DIR
     figures_dir: Path = FIGURES_DIR
     metrics_dir: Path = METRICS_DIR
+    models_dir: Path = MODELS_DIR
 
     def raw_season_path(self, season: int) -> Path:
         """Return the cached raw Statcast Parquet path for a given season."""
@@ -44,6 +46,7 @@ class PathConfig:
             self.artifacts_dir,
             self.figures_dir,
             self.metrics_dir,
+            self.models_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -239,9 +242,41 @@ DEFAULT_PSD_TOL: float = 1e-10
 DEFAULT_KKT_TOL: float = 1e-7
 
 # ---------------------------------------------------------------------------
+# Section 6: Out-of-Sample Evaluation, Calibration & Case Studies
+# ---------------------------------------------------------------------------
+CALIBRATED_OPT_PARAMS_PATH: Path = METRICS_DIR / "calibrated_optimization_params_2025.json"
+BACKTEST_METRICS_PATH: Path = METRICS_DIR / "backtest_2026.json"
+PITCHER_OPTIMALITY_CSV_PATH: Path = METRICS_DIR / "pitcher_optimality_2026.csv"
+CASE_STUDIES_PATH: Path = METRICS_DIR / "case_studies_2026.json"
+
+COUNT_BUCKETS: tuple[str, ...] = ("ahead", "even", "behind", "two_strike")
+COUNT_BUCKET_REPRESENTATIVE: dict[str, tuple[int, int]] = {
+    "ahead": (0, 1),
+    "even": (0, 0),
+    "behind": (2, 1),
+    "two_strike": (1, 2),
+}
+
+DEFAULT_LAMBDA0_GRID: tuple[float, ...] = (0.002, 0.005, 0.01, 0.02, 0.04)
+DEFAULT_TAU0_GRID: tuple[float, ...] = (0.001, 0.003, 0.006, 0.012, 0.025)
+DEFAULT_GAMMA_TTO_GRID: tuple[float, ...] = (0.0, 0.25, 0.5)
+
+DEFAULT_MIN_NORM_ENTROPY: float = 0.55
+DEFAULT_MAX_NORM_ENTROPY: float = 0.90
+TOP_QUARTILE_RUN_PREVENTION_FRAC: float = 0.25
+
+BOOTSTRAP_N_RESAMPLES: int = 2000
+NAMED_CASE_STUDY_PITCHERS: tuple[str, ...] = (
+    "Gray, Sonny",
+    "Webb, Logan",
+    "Imanaga, Shota",
+)
+
+# ---------------------------------------------------------------------------
 # Qualification & Optimization Defaults (referenced in later phases)
 # ---------------------------------------------------------------------------
 MIN_PITCH_TYPE_COUNT: int = 25
+MIN_REPERTOIRE_SIZE: int = 2
 MIN_STARTER_PITCHES: int = 500
 MIN_RELIEVER_PITCHES: int = 250
 RANDOM_SEED: int = 42

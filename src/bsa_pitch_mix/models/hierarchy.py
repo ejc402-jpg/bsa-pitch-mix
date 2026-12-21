@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.pipeline import Pipeline
@@ -17,7 +18,11 @@ from xgboost import XGBClassifier, XGBRegressor
 from bsa_pitch_mix.config import (
     ALL_BINARY_HEADS,
     ECE_NUM_BINS,
+    MIN_PITCH_TYPE_COUNT,
+    MODELS_DIR,
+    PHYSICAL_SIMILARITY_COLUMNS,
     RANDOM_SEED,
+    ROLE_FEATURE_NAMES,
     TEST_SEASONS,
     TRAIN_SEASONS,
     VAL_SEASONS,
@@ -41,6 +46,11 @@ from bsa_pitch_mix.models.baselines import (
     extract_outcome_targets,
     prepare_feature_frame,
     validate_season_split,
+)
+from bsa_pitch_mix.models.roles import (
+    RoleStandardizer,
+    compute_functional_role_profiles,
+    compute_state_weights,
 )
 
 
@@ -428,4 +438,132 @@ def train_and_evaluate_ladder(
         tier1_full_context=tier1_full,
         tier2_shape_only=tier2_shape,
         tier2_full_context=tier2_full,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Model & RoleStandardizer Persistence (artifacts/models/, gitignored)
+# ---------------------------------------------------------------------------
+TIER2_FULL_FILENAME: str = "tier2_xgboost_full_context.joblib"
+TIER2_SHAPE_FILENAME: str = "tier2_xgboost_shape_only.joblib"
+ROLE_STANDARDIZER_FILENAME: str = "role_standardizer_2023_2024.joblib"
+STATE_WEIGHTS_FILENAME: str = "state_weights_2023_2024.joblib"
+
+
+@dataclass(frozen=True)
+class PersistedModelArtifacts:
+    """Loaded Tier 2 XGBoost models and frozen 2023–2024 role standardization metadata."""
+
+    tier2_full_context: XGBoostHierarchicalModel
+    tier2_shape_only: XGBoostHierarchicalModel
+    role_standardizer: RoleStandardizer
+    state_weights: dict[tuple[int, ...], float]
+
+
+def fit_training_role_standardizer(
+    train_df: pd.DataFrame,
+    tier2_full_context: XGBoostHierarchicalModel,
+    *,
+    min_pitch_count: int = MIN_PITCH_TYPE_COUNT,
+    allowed_seasons: tuple[int, ...] = TRAIN_SEASONS,
+) -> tuple[RoleStandardizer, dict[tuple[int, ...], float]]:
+    """Fit ``RoleStandardizer`` and empirical state weights strictly on 2023–2024 training data."""
+    validate_season_split(train_df, allowed_seasons, "fit_training_role_standardizer")
+    state_weights = compute_state_weights(train_df)
+    train_preds = tier2_full_context.predict(train_df, calibrated=True)
+
+    profiles = compute_functional_role_profiles(
+        train_df,
+        train_preds,
+        min_pitch_count=min_pitch_count,
+        state_weights=state_weights,
+    )
+    if profiles.empty and min_pitch_count > 1:
+        profiles = compute_functional_role_profiles(
+            train_df,
+            train_preds,
+            min_pitch_count=1,
+            state_weights=state_weights,
+        )
+
+    available_phys = tuple(c for c in PHYSICAL_SIMILARITY_COLUMNS if c in profiles.columns)
+    scale_cols = (*ROLE_FEATURE_NAMES, *available_phys)
+    standardizer = RoleStandardizer.fit(
+        profiles,
+        scale_cols,
+        allowed_seasons=allowed_seasons,
+        enforce_split=True,
+    )
+    del train_preds, profiles
+    gc.collect()
+    return standardizer, state_weights
+
+
+def _dump_joblib_atomic(obj: Any, path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp"
+    joblib.dump(obj, tmp, compress=3)
+    tmp.replace(path)
+    return path
+
+
+def has_persisted_tier2_artifacts(models_dir: Path = MODELS_DIR) -> bool:
+    """Return True if all Tier 2 joblib artifacts and 2023–2024 standardizer exist on disk."""
+    required = (
+        models_dir / TIER2_FULL_FILENAME,
+        models_dir / TIER2_SHAPE_FILENAME,
+        models_dir / ROLE_STANDARDIZER_FILENAME,
+        models_dir / STATE_WEIGHTS_FILENAME,
+    )
+    return all(path.exists() for path in required)
+
+
+def save_tier2_artifacts(
+    tier2_full_context: XGBoostHierarchicalModel,
+    tier2_shape_only: XGBoostHierarchicalModel,
+    role_standardizer: RoleStandardizer,
+    state_weights: dict[tuple[int, ...], float],
+    *,
+    models_dir: Path = MODELS_DIR,
+) -> dict[str, Path]:
+    """Persist Tier 2 models and frozen 2023–2024 RoleStandardizer via joblib."""
+    models_dir.mkdir(parents=True, exist_ok=True)
+    return {
+        "tier2_full_context": _dump_joblib_atomic(
+            tier2_full_context, models_dir / TIER2_FULL_FILENAME
+        ),
+        "tier2_shape_only": _dump_joblib_atomic(
+            tier2_shape_only, models_dir / TIER2_SHAPE_FILENAME
+        ),
+        "role_standardizer": _dump_joblib_atomic(
+            role_standardizer, models_dir / ROLE_STANDARDIZER_FILENAME
+        ),
+        "state_weights": _dump_joblib_atomic(state_weights, models_dir / STATE_WEIGHTS_FILENAME),
+    }
+
+
+def load_tier2_artifacts(models_dir: Path = MODELS_DIR) -> PersistedModelArtifacts:
+    """Load persisted Tier 2 models and frozen 2023–2024 RoleStandardizer from disk."""
+    full_path = models_dir / TIER2_FULL_FILENAME
+    shape_path = models_dir / TIER2_SHAPE_FILENAME
+    std_path = models_dir / ROLE_STANDARDIZER_FILENAME
+    weights_path = models_dir / STATE_WEIGHTS_FILENAME
+
+    missing = [str(p) for p in (full_path, shape_path, std_path, weights_path) if not p.exists()]
+    if missing:
+        raise FileNotFoundError(
+            "Missing persisted Tier 2 model artifacts: "
+            + ", ".join(missing)
+            + ". Run `bsa-pitch-mix train` first."
+        )
+
+    tier2_full = joblib.load(full_path)
+    tier2_shape = joblib.load(shape_path)
+    role_std = joblib.load(std_path)
+    state_weights = joblib.load(weights_path)
+    return PersistedModelArtifacts(
+        tier2_full_context=tier2_full,
+        tier2_shape_only=tier2_shape,
+        role_standardizer=role_std,
+        state_weights=state_weights,
     )
