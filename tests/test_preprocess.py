@@ -13,13 +13,17 @@ from bsa_pitch_mix.cli import app
 from bsa_pitch_mix.config import EXOGENOUS_ARCHETYPES
 from bsa_pitch_mix.data.ingest import fetch_statcast_season, generate_date_chunks
 from bsa_pitch_mix.data.preprocess import (
+    REQUIRED_RAW_COLUMNS,
     add_game_state_features,
     assign_archetypes,
     clean_and_featurize,
     compute_fallback_arm_angle,
+    downcast_dataframe,
     filter_valid_pitches,
     fit_archetype_thresholds,
+    load_raw_parquet_columns,
     normalize_handedness_coordinates,
+    preprocess_seasons_to_parquet,
     preprocess_splits,
 )
 from tests.fixtures.synthetic_statcast import (
@@ -312,3 +316,104 @@ def test_cli_help_and_stub_commands() -> None:
     for stub_cmd in ("optimize", "backtest", "export-viz"):
         res = runner.invoke(app, [stub_cmd])
         assert res.exit_code == 0
+
+
+def test_column_pruned_parquet_loading_excludes_des_and_handles_missing_optional(
+    tmp_path: Path,
+) -> None:
+    """Pruned Parquet loader must exclude unused columns and tolerate missing optional columns."""
+    assert "des" not in REQUIRED_RAW_COLUMNS
+    assert "vx0" not in REQUIRED_RAW_COLUMNS
+
+    cohort = make_eight_archetype_cohort(game_year=2023).drop(columns=["arm_angle"])
+    cohort["des"] = "Long play-by-play description text that should never be loaded"
+    cohort["vx0"] = 12.345
+    cohort["fielder_2"] = 999999
+
+    raw_path = tmp_path / "statcast_2023.parquet"
+    cohort.to_parquet(raw_path, engine="pyarrow", index=False)
+
+    loaded = load_raw_parquet_columns(raw_path)
+    assert "des" not in loaded.columns
+    assert "vx0" not in loaded.columns
+    assert "fielder_2" not in loaded.columns
+    assert "arm_angle" not in loaded.columns
+    assert "release_speed" in loaded.columns
+    assert len(loaded) == len(cohort)
+
+
+def test_downcast_dataframe_dtypes() -> None:
+    """Verify numeric downcasting (float32/int16/int8/int32) and categorical string encoding."""
+    df = make_eight_archetype_cohort(game_year=2023)
+    df["events"] = "strikeout"
+    df["description"] = "swinging_strike"
+    df["bb_type"] = "ground_ball"
+
+    cleaned = clean_and_featurize(df)
+    downcast = downcast_dataframe(cleaned)
+
+    for float_col in ("release_speed", "pfx_x_arm", "pfx_z", "plate_x_arm", "delta_run_exp"):
+        assert downcast[float_col].dtype == np.float32
+    for int8_col in ("balls", "strikes", "same_hand", "n_thruorder_pitcher", "inning"):
+        assert downcast[int8_col].dtype == np.int8
+    assert downcast["game_year"].dtype == np.int16
+    assert downcast["at_bat_number"].dtype == np.int16
+    assert downcast["pitcher"].dtype == np.int32
+    assert downcast["game_pk"].dtype == np.int32
+
+    for cat_col in ("pitch_type", "p_throws", "stand", "events", "description", "bb_type"):
+        assert isinstance(downcast[cat_col].dtype, pd.CategoricalDtype)
+
+
+def test_streaming_preprocess_cli_and_split_equivalence(tmp_path: Path) -> None:
+    """Streaming per-split preprocessing matches in-memory thresholds and emits Rich telemetry."""
+    raw_dir = tmp_path / "raw"
+    processed_dir = tmp_path / "processed"
+    raw_dir.mkdir(parents=True)
+
+    full_frames: list[pd.DataFrame] = []
+    for year in (2023, 2024, 2025, 2026):
+        season_df = make_eight_archetype_cohort(game_year=year)
+        season_df["description"] = "called_strike"
+        season_df["events"] = None
+        season_df["bb_type"] = None
+        season_df["des"] = f"unused description text {year}"
+        full_frames.append(season_df.drop(columns=["des"]))
+        season_df.to_parquet(raw_dir / f"statcast_{year}.parquet", engine="pyarrow", index=False)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        app,
+        [
+            "preprocess",
+            "--raw-dir",
+            str(raw_dir),
+            "--processed-dir",
+            str(processed_dir),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    for year in (2023, 2024, 2025, 2026):
+        assert f"Season {year}" in result.output
+    assert "RSS" in result.output
+
+    # Compare against in-memory preprocess_splits reference
+    expected = preprocess_splits(pd.concat(full_frames, ignore_index=True))
+    summary = preprocess_seasons_to_parquet(
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+    )
+    assert summary.thresholds == expected.thresholds
+
+    for split_name, expected_df in (
+        ("train", expected.train),
+        ("val", expected.val),
+        ("test", expected.test),
+    ):
+        saved = pd.read_parquet(processed_dir / f"statcast_{split_name}.parquet", engine="pyarrow")
+        assert "des" not in saved.columns
+        assert len(saved) == len(expected_df)
+        assert saved["release_speed"].dtype == np.float32
+        assert saved["balls"].dtype == np.int8
+        assert isinstance(saved["pitch_type"].dtype, pd.CategoricalDtype)
+        assert set(saved["archetype"].unique()) == set(EXOGENOUS_ARCHETYPES)

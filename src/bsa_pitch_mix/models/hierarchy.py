@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import math
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from bsa_pitch_mix.models.baselines import (
     CountRunValueTable,
     EmpiricalPriorModel,
     FeatureView,
+    Float32Caster,
     FloatArray,
     HierarchicalPredictions,
     LinearHierarchicalModel,
@@ -55,7 +57,7 @@ class XGBHierarchyConfig:
     reg_lambda: float = 1.0
     tree_method: str = "hist"
     random_state: int = RANDOM_SEED
-    n_jobs: int = -1
+    n_jobs: int = 4
 
 
 class XGBoostHierarchicalModel:
@@ -154,12 +156,12 @@ class XGBoostHierarchicalModel:
         )
         targets = extract_outcome_targets(train_df)
         self._rv_table = CountRunValueTable.fit(train_df, targets)
-        x_all = prepare_feature_frame(train_df, self.feature_view)
+        x_all = prepare_feature_frame(train_df, self.feature_view, numeric_dtype=np.float32)
 
         self._binary_models = {}
         for head in ALL_BINARY_HEADS:
             mask, y_target = targets.head_mask_and_target(head)
-            x_sub = x_all.loc[mask]
+            x_sub = x_all if bool(np.all(mask)) else x_all.loc[mask]
             y_sub = y_target[mask]
             if len(y_sub) == 0:
                 self._binary_models[head] = ConstantBinaryModel(0.5)
@@ -170,8 +172,13 @@ class XGBoostHierarchicalModel:
                     steps=[
                         (
                             "preprocess",
-                            build_feature_transformer(self.feature_view, scale_numeric=False),
+                            build_feature_transformer(
+                                self.feature_view,
+                                scale_numeric=False,
+                                output_dtype=np.float32,
+                            ),
                         ),
+                        ("to_float32", Float32Caster()),
                         ("clf", self._make_classifier()),
                     ]
                 )
@@ -180,7 +187,7 @@ class XGBoostHierarchicalModel:
 
         bip_mask = targets.is_bip & np.isfinite(targets.delta_run_exp)
         x_bip = x_all.loc[bip_mask]
-        y_bip = targets.delta_run_exp[bip_mask]
+        y_bip = targets.delta_run_exp[bip_mask].astype(np.float32)
         if len(y_bip) < 2:
             mean_val = float(np.mean(y_bip)) if len(y_bip) == 1 else 0.0
             self._bip_regressor = ConstantRegressorModel(mean_val)
@@ -189,13 +196,21 @@ class XGBoostHierarchicalModel:
                 steps=[
                     (
                         "preprocess",
-                        build_feature_transformer(self.feature_view, scale_numeric=False),
+                        build_feature_transformer(
+                            self.feature_view,
+                            scale_numeric=False,
+                            output_dtype=np.float32,
+                        ),
                     ),
+                    ("to_float32", Float32Caster()),
                     ("reg", self._make_regressor()),
                 ]
             )
             reg_pipe.fit(x_bip, y_bip)
             self._bip_regressor = reg_pipe
+
+        del x_all, x_bip, y_bip
+        gc.collect()
 
         self._calibrators = {}
         self.calibrated_seasons = ()
@@ -235,7 +250,7 @@ class XGBoostHierarchicalModel:
         if not self.is_fitted or self._rv_table is None:
             raise RuntimeError("XGBoostHierarchicalModel must be fitted before calling predict().")
 
-        x_all = prepare_feature_frame(df, self.feature_view)
+        x_all = prepare_feature_frame(df, self.feature_view, numeric_dtype=np.float32)
         probs: dict[str, FloatArray] = {}
         for head in ALL_BINARY_HEADS:
             raw_p = np.asarray(
@@ -333,11 +348,13 @@ def train_and_evaluate_ladder(
         .fit(train_df)
         .calibrate(val_df, method=calibration_method)
     )
+    gc.collect()
     tier1_full = (
         LinearHierarchicalModel(feature_view="full_context")
         .fit(train_df)
         .calibrate(val_df, method=calibration_method)
     )
+    gc.collect()
 
     # Tier 2: calibrated XGBoost hierarchy (Shape-Only and Full Context)
     tier2_shape = (
@@ -345,11 +362,13 @@ def train_and_evaluate_ladder(
         .fit(train_df)
         .calibrate(val_df, method=calibration_method)
     )
+    gc.collect()
     tier2_full = (
         XGBoostHierarchicalModel(feature_view="full_context", config=xgb_config)
         .fit(train_df)
         .calibrate(val_df, method=calibration_method)
     )
+    gc.collect()
 
     models_report: dict[str, Any] = {
         "tier0_empirical_prior": {

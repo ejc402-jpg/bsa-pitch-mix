@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Annotated, Literal
 
-import pandas as pd
 import typer
 from rich.console import Console
 from rich.table import Table
@@ -17,8 +16,9 @@ from bsa_pitch_mix.config import (
     PROCESSED_DATA_DIR,
     RAW_DATA_DIR,
 )
-from bsa_pitch_mix.data.ingest import ingest_seasons, load_raw_seasons
-from bsa_pitch_mix.data.preprocess import preprocess_splits
+from bsa_pitch_mix.data.ingest import ingest_seasons
+from bsa_pitch_mix.data.preprocess import preprocess_seasons_to_parquet
+from bsa_pitch_mix.models.baselines import load_modeling_split
 from bsa_pitch_mix.models.hierarchy import XGBHierarchyConfig, train_and_evaluate_ladder
 
 app = typer.Typer(
@@ -89,19 +89,17 @@ def preprocess(
 ) -> None:
     """Run leak-free filtering, LHP arm-side normalization, game state, and exogenous archetypes."""
     target_seasons = tuple(seasons) if seasons else ALL_SEASONS
-    raw_df = load_raw_seasons(seasons=target_seasons, raw_dir=raw_dir)
-    splits = preprocess_splits(raw_df)
-
-    processed_dir.mkdir(parents=True, exist_ok=True)
-    for split_name, frame in (("train", splits.train), ("val", splits.val), ("test", splits.test)):
-        out_path = processed_dir / f"statcast_{split_name}.parquet"
-        frame.to_parquet(out_path, engine="pyarrow", index=False)
-        console.print(f"  [green]Saved {split_name} ({len(frame):,} rows):[/green] {out_path}")
+    summary = preprocess_seasons_to_parquet(
+        seasons=target_seasons,
+        raw_dir=raw_dir,
+        processed_dir=processed_dir,
+        console=console,
+    )
 
     console.print(
         f"[bold]Fitted training thresholds[/bold]: "
-        f"arm_angle_median={splits.thresholds.arm_angle_median}, "
-        f"fallback_angle_median={splits.thresholds.fallback_angle_median:.2f}°"
+        f"arm_angle_median={summary.thresholds.arm_angle_median}, "
+        f"fallback_angle_median={summary.thresholds.fallback_angle_median:.2f}°"
     )
 
 
@@ -136,6 +134,10 @@ def train(
         int,
         typer.Option("--max-depth", help="Maximum tree depth for Tier 2 XGBoost heads."),
     ] = 5,
+    n_jobs: Annotated[
+        int,
+        typer.Option("--n-jobs", help="CPU thread limit for Tier 2 XGBoost training."),
+    ] = 4,
 ) -> None:
     """Train Tier 0/1/2 hierarchical models (2023–2024), calibrate (2025), evaluate (2026)."""
     split_paths = {
@@ -150,17 +152,22 @@ def train(
         )
         raise typer.Exit(code=1)
 
-    train_df = pd.read_parquet(split_paths["train"], engine="pyarrow")
-    val_df = pd.read_parquet(split_paths["val"], engine="pyarrow")
-    test_df = pd.read_parquet(split_paths["test"], engine="pyarrow")
+    train_df = load_modeling_split(split_paths["train"])
+    val_df = load_modeling_split(split_paths["val"])
+    test_df = load_modeling_split(split_paths["test"])
 
     console.print(
         f"[bold blue]Training 3-tier hierarchical ladder[/bold blue] "
         f"(train={len(train_df):,}, val={len(val_df):,}, test={len(test_df):,}, "
-        f"calibration={calibration_method})"
+        f"calibration={calibration_method}, tree_method=hist, n_jobs={n_jobs})"
     )
 
-    xgb_cfg = XGBHierarchyConfig(n_estimators=n_estimators, max_depth=max_depth)
+    xgb_cfg = XGBHierarchyConfig(
+        n_estimators=n_estimators,
+        max_depth=max_depth,
+        tree_method="hist",
+        n_jobs=n_jobs,
+    )
     result = train_and_evaluate_ladder(
         train_df,
         val_df,

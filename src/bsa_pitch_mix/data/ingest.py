@@ -9,6 +9,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from bsa_pitch_mix.config import (
     ALL_SEASONS,
@@ -248,24 +249,39 @@ def ingest_seasons(
     return cached_paths
 
 
-def load_raw_season(season: int, *, raw_dir: Path = RAW_DATA_DIR) -> pd.DataFrame:
-    """Load a cached raw Statcast Parquet file for a single season."""
+def load_raw_season(
+    season: int,
+    *,
+    raw_dir: Path = RAW_DATA_DIR,
+    columns: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Load a cached raw Statcast Parquet file for a single season.
+
+    When ``columns`` is provided, checks the Parquet schema first via
+    ``pyarrow.parquet.ParquetFile(path).schema.names`` and reads only the
+    available subset so missing optional columns (e.g. ``arm_angle``) do not crash.
+    """
     path = raw_dir / f"statcast_{season}.parquet"
     if not path.exists():
         raise FileNotFoundError(
             f"Cached Statcast file not found for season {season}: {path}. "
             "Run `bsa-pitch-mix ingest` first."
         )
-    return pd.read_parquet(path, engine="pyarrow")
+    if columns is None:
+        return pd.read_parquet(path, engine="pyarrow")
+    available = set(pq.ParquetFile(path).schema.names)
+    selected = [col for col in columns if col in available]
+    return pd.read_parquet(path, columns=selected, engine="pyarrow")
 
 
 def load_raw_seasons(
     seasons: Sequence[int] = ALL_SEASONS,
     *,
     raw_dir: Path = RAW_DATA_DIR,
+    columns: Sequence[str] | None = None,
 ) -> pd.DataFrame:
     """Load and concatenate cached raw Statcast Parquet files across seasons."""
     if not seasons:
         raise ValueError("seasons must be a non-empty sequence.")
-    frames = [load_raw_season(season, raw_dir=raw_dir) for season in seasons]
+    frames = [load_raw_season(season, raw_dir=raw_dir, columns=columns) for season in seasons]
     return pd.concat(frames, ignore_index=True)

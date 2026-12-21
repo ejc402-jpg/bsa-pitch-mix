@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from numpy.typing import NDArray
 from scipy.special import expit, logit
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.isotonic import IsotonicRegression
@@ -35,12 +39,46 @@ from bsa_pitch_mix.config import (
     VAL_SEASONS,
     WHIFF_DESCRIPTIONS,
 )
-from bsa_pitch_mix.data.preprocess import compute_fallback_arm_angle
+from bsa_pitch_mix.data.preprocess import compute_fallback_arm_angle, downcast_dataframe
 
 FeatureView = Literal["shape_only", "full_context"]
 CalibrationMethod = Literal["isotonic", "platt"]
 FloatArray = NDArray[np.float64]
 BoolArray = NDArray[np.bool_]
+
+# Minimal columns needed by Tier 0/1/2 hierarchical models and evaluation
+MODEL_REQUIRED_COLUMNS: tuple[str, ...] = (
+    "game_year",
+    *FULL_CONTEXT_NUMERIC_FEATURES,
+    *FULL_CONTEXT_CATEGORICAL_FEATURES,
+    "release_pos_x",
+    "description",
+    "bb_type",
+    "launch_speed",
+    "launch_angle",
+    "delta_run_exp",
+    "is_swing",
+    "is_called_strike",
+    "is_whiff",
+    "is_bip",
+    "is_gb",
+    "is_pu",
+    "is_hard_hit",
+)
+
+
+def load_modeling_split(
+    path: Path,
+    *,
+    columns: Sequence[str] = MODEL_REQUIRED_COLUMNS,
+) -> pd.DataFrame:
+    """Load only the modeling columns present in a processed Parquet split and downcast."""
+    if not path.exists():
+        raise FileNotFoundError(f"Processed split Parquet file not found: {path}")
+    available = set(pq.ParquetFile(path).schema.names)
+    selected = list(dict.fromkeys(col for col in columns if col in available))
+    df = pd.read_parquet(path, columns=selected, engine="pyarrow")
+    return downcast_dataframe(df, inplace=True)
 
 
 # ---------------------------------------------------------------------------
@@ -110,6 +148,26 @@ class OutcomeTargets:
         return mask, target.astype(np.int8)
 
 
+def _series_lower_isin(series: pd.Series, targets: frozenset[str]) -> BoolArray:
+    """Case/whitespace-insensitive set membership without expanding categoricals to strings."""
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        cats = series.cat.categories
+        matched_cats = np.array(
+            [str(cat).strip().lower() in targets for cat in cats],
+            dtype=bool,
+        )
+        codes = series.cat.codes.to_numpy()
+        out = np.zeros(len(codes), dtype=bool)
+        valid = codes >= 0
+        if bool(np.any(valid)):
+            out[valid] = matched_cats[codes[valid]]
+        return out
+    return np.asarray(
+        series.astype("string").str.strip().str.lower().isin(targets).fillna(False),
+        dtype=np.bool_,
+    )
+
+
 def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
     """Derive mutually consistent hierarchical outcome indicators from Statcast columns.
 
@@ -120,16 +178,12 @@ def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
     if "delta_run_exp" not in df.columns:
         raise ValueError("extract_outcome_targets requires 'delta_run_exp' column.")
 
-    desc: pd.Series | None = (
-        df["description"].astype("string").str.strip().str.lower()
-        if "description" in df.columns
-        else None
-    )
+    desc_series: pd.Series | None = df["description"] if "description" in df.columns else None
 
     if "is_swing" in df.columns:
         is_swing = df["is_swing"].astype(bool).to_numpy(dtype=bool)
-    elif desc is not None:
-        is_swing = desc.isin(SWING_DESCRIPTIONS).fillna(False).to_numpy(dtype=bool)
+    elif desc_series is not None:
+        is_swing = _series_lower_isin(desc_series, SWING_DESCRIPTIONS)
     else:
         raise ValueError("extract_outcome_targets requires 'description' or 'is_swing'.")
 
@@ -137,10 +191,8 @@ def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
 
     if "is_called_strike" in df.columns:
         is_called_strike = is_take & df["is_called_strike"].astype(bool).to_numpy(dtype=bool)
-    elif desc is not None:
-        is_called_strike = is_take & desc.isin(CALLED_STRIKE_DESCRIPTIONS).fillna(False).to_numpy(
-            dtype=bool
-        )
+    elif desc_series is not None:
+        is_called_strike = is_take & _series_lower_isin(desc_series, CALLED_STRIKE_DESCRIPTIONS)
     else:
         raise ValueError("extract_outcome_targets requires 'description' or 'is_called_strike'.")
 
@@ -148,8 +200,8 @@ def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
 
     if "is_whiff" in df.columns:
         is_whiff = is_swing & df["is_whiff"].astype(bool).to_numpy(dtype=bool)
-    elif desc is not None:
-        is_whiff = is_swing & desc.isin(WHIFF_DESCRIPTIONS).fillna(False).to_numpy(dtype=bool)
+    elif desc_series is not None:
+        is_whiff = is_swing & _series_lower_isin(desc_series, WHIFF_DESCRIPTIONS)
     else:
         raise ValueError("extract_outcome_targets requires 'description' or 'is_whiff'.")
 
@@ -157,38 +209,41 @@ def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
 
     if "is_bip" in df.columns:
         is_bip = is_contact & df["is_bip"].astype(bool).to_numpy(dtype=bool)
-    elif desc is not None:
-        is_bip = is_contact & desc.isin(BIP_DESCRIPTIONS).fillna(False).to_numpy(dtype=bool)
+    elif desc_series is not None:
+        is_bip = is_contact & _series_lower_isin(desc_series, BIP_DESCRIPTIONS)
     else:
         raise ValueError("extract_outcome_targets requires 'description' or 'is_bip'.")
 
     is_foul = is_contact & (~is_bip)
 
     # Batted-ball role targets (conditioned on BIP)
-    bb_type = (
-        df["bb_type"].astype("string").str.strip().str.lower()
-        if "bb_type" in df.columns
-        else pd.Series(pd.NA, index=df.index, dtype="string")
-    )
+    bb_series: pd.Series | None = df["bb_type"] if "bb_type" in df.columns else None
     launch_angle = (
         pd.to_numeric(df["launch_angle"], errors="coerce")
         if "launch_angle" in df.columns
-        else pd.Series(np.nan, index=df.index, dtype=float)
+        else pd.Series(np.nan, index=df.index, dtype=np.float32)
     )
     launch_speed = (
         pd.to_numeric(df["launch_speed"], errors="coerce")
         if "launch_speed" in df.columns
-        else pd.Series(np.nan, index=df.index, dtype=float)
+        else pd.Series(np.nan, index=df.index, dtype=np.float32)
     )
+
+    has_bb = (
+        bb_series.notna().to_numpy(dtype=bool) if bb_series is not None else np.zeros(n, dtype=bool)
+    )
+    has_la = launch_angle.notna().to_numpy(dtype=bool)
 
     if "is_gb" in df.columns:
         gb_known = df["is_gb"].notna().to_numpy(dtype=bool)
         is_gb = is_bip & df["is_gb"].fillna(False).astype(bool).to_numpy(dtype=bool)
     else:
-        has_bb = bb_type.notna().to_numpy(dtype=bool)
-        has_la = launch_angle.notna().to_numpy(dtype=bool)
         gb_known = has_bb | has_la
-        gb_from_bb = (bb_type == "ground_ball").fillna(False).to_numpy(dtype=bool)
+        gb_from_bb = (
+            _series_lower_isin(bb_series, frozenset({"ground_ball"}))
+            if bb_series is not None
+            else np.zeros(n, dtype=bool)
+        )
         gb_from_la = (launch_angle < 10.0).fillna(False).to_numpy(dtype=bool)
         is_gb = is_bip & np.where(has_bb, gb_from_bb, gb_from_la)
     gb_mask = is_bip & gb_known
@@ -197,10 +252,12 @@ def extract_outcome_targets(df: pd.DataFrame) -> OutcomeTargets:
         pu_known = df["is_pu"].notna().to_numpy(dtype=bool)
         is_pu = is_bip & df["is_pu"].fillna(False).astype(bool).to_numpy(dtype=bool)
     else:
-        has_bb = bb_type.notna().to_numpy(dtype=bool)
-        has_la = launch_angle.notna().to_numpy(dtype=bool)
         pu_known = has_bb | has_la
-        pu_from_bb = (bb_type == "popup").fillna(False).to_numpy(dtype=bool)
+        pu_from_bb = (
+            _series_lower_isin(bb_series, frozenset({"popup"}))
+            if bb_series is not None
+            else np.zeros(n, dtype=bool)
+        )
         pu_from_la = (launch_angle >= 50.0).fillna(False).to_numpy(dtype=bool)
         is_pu = is_bip & np.where(has_bb, pu_from_bb, pu_from_la)
     pu_mask = is_bip & pu_known
@@ -642,12 +699,31 @@ def get_feature_columns(feature_view: FeatureView) -> tuple[tuple[str, ...], tup
     )
 
 
-def prepare_feature_frame(df: pd.DataFrame, feature_view: FeatureView) -> pd.DataFrame:
+class Float32Caster(BaseEstimator, TransformerMixin):
+    """Cast transformed 2D feature matrices to contiguous ``float32`` ndarrays."""
+
+    def fit(self, x: Any, y: Any = None) -> Float32Caster:
+        """Mark transformer as fitted for scikit-learn Pipeline compatibility."""
+        self.is_fitted_: bool = True
+        return self
+
+    def transform(self, x: Any) -> NDArray[np.float32]:
+        """Return a C-contiguous ``float32`` array."""
+        return np.ascontiguousarray(x, dtype=np.float32)
+
+
+def prepare_feature_frame(
+    df: pd.DataFrame,
+    feature_view: FeatureView,
+    *,
+    numeric_dtype: type[np.floating[Any]] = np.float32,
+) -> pd.DataFrame:
     """Build a clean feature DataFrame for either Shape-Only ('Stuff') or Full Context view.
 
     Uses arm-normalized horizontal coordinates exclusively (never raw ``pfx_x``,
     ``release_pos_x``, or ``plate_x``) and fills missing ``arm_angle`` values with
     the handedness-invariant ``atan2(release_pos_z, |release_pos_x_arm|)`` fallback.
+    Numeric columns default to ``float32`` for low-memory training.
     """
     num_cols, cat_cols = get_feature_columns(feature_view)
     out = pd.DataFrame(index=df.index)
@@ -668,13 +744,13 @@ def prepare_feature_frame(df: pd.DataFrame, feature_view: FeatureView) -> pd.Dat
             elif fallback_angle is not None:
                 series = fallback_angle
             else:
-                series = pd.Series(np.nan, index=df.index, dtype=float)
-            out[col] = series.astype(np.float64)
+                series = pd.Series(np.nan, index=df.index, dtype=numeric_dtype)
+            out[col] = series.astype(numeric_dtype)
         elif col in df.columns:
-            out[col] = pd.to_numeric(df[col], errors="coerce").astype(np.float64)
+            out[col] = pd.to_numeric(df[col], errors="coerce").astype(numeric_dtype)
         else:
             # Optional Statcast fields (e.g. release_spin_rate, release_extension)
-            out[col] = np.nan
+            out[col] = np.full(len(df), np.nan, dtype=numeric_dtype)
 
     for col in cat_cols:
         if col not in df.columns:
@@ -690,6 +766,7 @@ def build_feature_transformer(
     feature_view: FeatureView,
     *,
     scale_numeric: bool = True,
+    output_dtype: type[np.floating[Any]] = np.float32,
 ) -> ColumnTransformer:
     """Construct an unfitted sklearn ColumnTransformer for the requested feature view."""
     num_cols, cat_cols = get_feature_columns(feature_view)
@@ -703,7 +780,10 @@ def build_feature_transformer(
     cat_pipeline = Pipeline(
         steps=[
             ("imputer", SimpleImputer(strategy="most_frequent")),
-            ("encoder", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+            (
+                "encoder",
+                OneHotEncoder(handle_unknown="ignore", sparse_output=False, dtype=output_dtype),
+            ),
         ]
     )
 
@@ -983,7 +1063,7 @@ class LinearHierarchicalModel:
         self._binary_models = {}
         for head in ALL_BINARY_HEADS:
             mask, y_target = targets.head_mask_and_target(head)
-            x_sub = x_all.loc[mask]
+            x_sub = x_all if bool(np.all(mask)) else x_all.loc[mask]
             y_sub = y_target[mask]
             if len(y_sub) == 0:
                 self._binary_models[head] = ConstantBinaryModel(0.5)

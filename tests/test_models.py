@@ -23,6 +23,7 @@ from bsa_pitch_mix.models.baselines import (
     compute_log_loss,
     evaluate_predictions,
     extract_outcome_targets,
+    load_modeling_split,
     prepare_feature_frame,
 )
 from bsa_pitch_mix.models.hierarchy import (
@@ -337,3 +338,58 @@ def test_cli_train_saves_model_comparison_json(
             assert "log_loss" in entry["heads"][head]
             assert "brier_score" in entry["heads"][head]
             assert "ece" in entry["heads"][head]
+
+
+def test_xgboost_low_memory_defaults_and_float32_matrices(
+    splits_2023_2026: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame],
+) -> None:
+    """XGBoost defaults must use hist, n_jobs=4, and feed float32 matrices to estimators."""
+    default_cfg = XGBHierarchyConfig()
+    assert default_cfg.tree_method == "hist"
+    assert default_cfg.n_jobs == 4
+
+    train_df, _, test_df = splits_2023_2026
+    x_full = prepare_feature_frame(train_df, "full_context")
+    for col in ("release_speed", "pfx_x_arm", "plate_x_arm", "plate_z"):
+        assert x_full[col].dtype == np.float32
+
+    cfg = XGBHierarchyConfig(n_estimators=10, max_depth=3)
+    model = XGBoostHierarchicalModel(feature_view="full_context", config=cfg).fit(train_df)
+
+    swing_pipe = model._binary_models["swing"]
+    clf = swing_pipe.named_steps["clf"]
+    assert clf.tree_method == "hist"
+    assert clf.n_jobs == 4
+
+    transformed = swing_pipe[:-1].transform(prepare_feature_frame(test_df, "full_context"))
+    assert transformed.dtype == np.float32
+
+    bip_pipe = model._bip_regressor
+    reg = bip_pipe.named_steps["reg"]
+    assert reg.tree_method == "hist"
+    assert reg.n_jobs == 4
+    bip_transformed = bip_pipe[:-1].transform(prepare_feature_frame(test_df, "full_context"))
+    assert bip_transformed.dtype == np.float32
+
+
+def test_load_modeling_split_prunes_extra_columns(
+    splits_2023_2026: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame],
+    tmp_path: Path,
+) -> None:
+    """load_modeling_split must read only modeling columns and ignore unused metadata/text."""
+    train_df, _, _ = splits_2023_2026
+    augmented = train_df.copy()
+    augmented["des"] = "unused text column"
+    augmented["player_name"] = "Gray, Sonny"
+    augmented["events"] = "field_out"
+
+    split_path = tmp_path / "statcast_train.parquet"
+    augmented.to_parquet(split_path, engine="pyarrow", index=False)
+
+    loaded = load_modeling_split(split_path)
+    assert "des" not in loaded.columns
+    assert "player_name" not in loaded.columns
+    assert "events" not in loaded.columns
+    assert "release_speed" in loaded.columns
+    assert loaded["release_speed"].dtype == np.float32
+    assert isinstance(loaded["pitch_type"].dtype, pd.CategoricalDtype)
