@@ -211,6 +211,34 @@ PROB_CLIP_EPS: float = 1e-6
 ECE_NUM_BINS: int = 15
 
 # ---------------------------------------------------------------------------
+# Section 4–5: Functional Pitch Roles, Similarity & Optimization Defaults
+# ---------------------------------------------------------------------------
+ROLE_FEATURE_NAMES: tuple[str, ...] = (
+    "called_strike_given_take",
+    "chase_rate",
+    "whiff_given_swing",
+    "gb_given_bip",
+    "pu_given_bip",
+    "weak_contact_given_bip",
+)
+
+PHYSICAL_SIMILARITY_COLUMNS: tuple[str, ...] = (
+    "release_speed",
+    "pfx_x_arm",
+    "pfx_z",
+    "release_spin_rate",
+    "release_extension",
+)
+
+STRIKE_ZONE_OUT_OF_ZONE_CODES: frozenset[int] = frozenset({11, 12, 13, 14})
+STRIKE_ZONE_HALF_WIDTH_FT: float = 0.83
+STRIKE_ZONE_BOT_FT: float = 1.5
+STRIKE_ZONE_TOP_FT: float = 3.5
+
+DEFAULT_PSD_TOL: float = 1e-10
+DEFAULT_KKT_TOL: float = 1e-7
+
+# ---------------------------------------------------------------------------
 # Qualification & Optimization Defaults (referenced in later phases)
 # ---------------------------------------------------------------------------
 MIN_PITCH_TYPE_COUNT: int = 25
