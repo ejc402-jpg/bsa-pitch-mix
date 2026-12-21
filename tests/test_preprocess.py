@@ -313,12 +313,9 @@ def test_cli_help_and_stub_commands() -> None:
     for cmd in ("ingest", "preprocess", "train", "optimize", "backtest", "export-viz"):
         assert cmd in help_result.stdout
 
-    for cmd in ("optimize", "backtest"):
+    for cmd in ("optimize", "backtest", "export-viz"):
         res = runner.invoke(app, [cmd, "--help"])
         assert res.exit_code == 0
-
-    stub_res = runner.invoke(app, ["export-viz"])
-    assert stub_res.exit_code == 0
 
 
 def test_column_pruned_parquet_loading_excludes_des_and_handles_missing_optional(

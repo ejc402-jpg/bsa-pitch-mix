@@ -17,6 +17,7 @@ from bsa_pitch_mix.config import (
     CALIBRATED_OPT_PARAMS_PATH,
     CASE_STUDIES_PATH,
     DEFAULT_CHUNK_DAYS,
+    FIGURES_DIR,
     MIN_PITCH_TYPE_COUNT,
     MIN_RELIEVER_PITCHES,
     MIN_STARTER_PITCHES,
@@ -51,6 +52,7 @@ from bsa_pitch_mix.models.hierarchy import (
     save_tier2_artifacts,
     train_and_evaluate_ladder,
 )
+from bsa_pitch_mix.viz.plots import export_all_figures
 
 app = typer.Typer(
     name="bsa-pitch-mix",
@@ -701,9 +703,111 @@ def backtest(
 
 
 @app.command(name="export-viz")
-def export_viz() -> None:
-    """Export static PNG/SVG and interactive Plotly JSON/HTML figures (stub)."""
-    console.print("[yellow]export-viz: Not yet implemented (scheduled for Phase 6).[/yellow]")
+def export_viz(
+    processed_dir: Annotated[
+        Path,
+        typer.Option(
+            "--processed-dir",
+            help="Directory containing processed statcast_test.parquet (2026).",
+        ),
+    ] = PROCESSED_DATA_DIR,
+    models_dir: Annotated[
+        Path,
+        typer.Option(
+            "--models-dir",
+            help="Directory containing persisted Tier 2 joblib artifacts.",
+        ),
+    ] = MODELS_DIR,
+    model_comparison_path: Annotated[
+        Path,
+        typer.Option(
+            "--model-comparison-path",
+            help="Path to model_comparison.json from `bsa-pitch-mix train`.",
+        ),
+    ] = MODEL_COMPARISON_METRICS_PATH,
+    backtest_path: Annotated[
+        Path,
+        typer.Option(
+            "--backtest-path",
+            help="Path to backtest_2026.json from `bsa-pitch-mix backtest`.",
+        ),
+    ] = BACKTEST_METRICS_PATH,
+    pitcher_csv_path: Annotated[
+        Path,
+        typer.Option(
+            "--pitcher-csv-path",
+            help="Path to pitcher_optimality_2026.csv from `bsa-pitch-mix backtest`.",
+        ),
+    ] = PITCHER_OPTIMALITY_CSV_PATH,
+    case_studies_path: Annotated[
+        Path,
+        typer.Option(
+            "--case-studies-path",
+            help="Path to case_studies_2026.json from `bsa-pitch-mix backtest`.",
+        ),
+    ] = CASE_STUDIES_PATH,
+    output_dir: Annotated[
+        Path,
+        typer.Option(
+            "--output-dir",
+            help="Output directory for dual static PNG + interactive Plotly JSON/HTML figures.",
+        ),
+    ] = FIGURES_DIR,
+    skip_png: Annotated[
+        bool,
+        typer.Option(
+            "--skip-png",
+            help="Export interactive Plotly JSON and HTML only (skip Kaleido PNG export).",
+        ),
+    ] = False,
+) -> None:
+    """Export all 5 figures as 300-DPI static PNGs plus interactive Plotly JSON and HTML."""
+    test_path = processed_dir / "statcast_test.parquet"
+    required = (
+        model_comparison_path,
+        backtest_path,
+        pitcher_csv_path,
+        case_studies_path,
+        test_path,
+    )
+    missing = [str(p) for p in required if not p.exists()]
+    if missing:
+        console.print(
+            "[bold red]Missing required inputs for export-viz:[/bold red]\n  "
+            + "\n  ".join(missing)
+            + "\nRun `preprocess`, `train`, `optimize`, and `backtest` first."
+        )
+        raise typer.Exit(code=1)
+
+    tier2_full: XGBoostHierarchicalModel | None = None
+    if has_persisted_tier2_artifacts(models_dir):
+        artifacts = load_tier2_artifacts(models_dir)
+        tier2_full = artifacts.tier2_full_context
+
+    console.print(
+        f"[bold blue]Exporting 5 dual-output figures[/bold blue] "
+        f"(output={output_dir}, png={not skip_png})..."
+    )
+    exported = export_all_figures(
+        model_comparison_path=model_comparison_path,
+        backtest_path=backtest_path,
+        pitcher_csv_path=pitcher_csv_path,
+        case_studies_path=case_studies_path,
+        test_parquet_path=test_path,
+        tier2_full_context=tier2_full,
+        output_dir=output_dir,
+        write_png=not skip_png,
+    )
+
+    table = Table(title="Exported Visualization Artifacts")
+    table.add_column("Figure", style="cyan")
+    table.add_column("Formats")
+    table.add_column("Directory")
+    for fig_name, paths in exported.items():
+        fmt_list = ", ".join(sorted(paths.keys()))
+        table.add_row(fig_name, fmt_list, str(output_dir))
+    console.print(table)
+    console.print(f"[green]Exported {len(exported)} figure bundles to:[/green] {output_dir}")
 
 
 if __name__ == "__main__":
